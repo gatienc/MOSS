@@ -1,0 +1,47 @@
+default_language_version:
+  python: python3
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      # list of supported hooks: https://pre-commit.com/hooks.html
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-docstring-first
+      - id: check-yaml
+      - id: debug-statements
+      - id: detect-private-key
+      - id: check-executables-have-shebangs
+      - id: check-toml
+      - id: check-case-conflict
+      - id: check-added-large-files
+        exclude: uv.lock
+
+  # python docstring formatting
+  - repo: https://github.com/myint/docformatter
+    rev: v1.7.8
+    hooks:
+      - id: docformatter
+        args: [--in-place, --style=sphinx, --wrap-summaries=99, --wrap-descriptions=99]
+        files: ^super_resolved_prediction/
+
+  # python linting (with autofixes: import sorting I001, unused imports F401, ...)
+  # and formatting. ruff natively handles .py AND .ipynb — no nbQA needed.
+  # NOTE: keep this rev in sync with the ruff version in pyproject.toml dev deps.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.9
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  # Check the whole project in its uv environment, including optional Slurm imports.
+  - repo: local
+    hooks:
+      - id: ty
+        name: ty check
+        entry: uv run --group slurm ty check
+        language: system
+        pass_filenames: false
+        files: '(\.pyi?$|^pyproject\.toml$|^uv\.lock$|^\.pre-commit-config\.yaml$)'
