@@ -1,9 +1,9 @@
 # MOSS: Generative Super-Resolved Semantic Segmentation from Satellite Image Time Series
 
 [![Website](https://img.shields.io/badge/Website-MOSS-56a559?style=flat-square)](https://gatien.chenu.me/moss/)
-![Paper](https://img.shields.io/badge/Paper-arXiv%20(soon)-b31b1b?style=flat-square&logo=arxiv&logoColor=white)
+[![Paper](https://img.shields.io/badge/Paper-arXiv:2612.24898-b31b1b?style=flat-square&logo=arxiv&logoColor=white)](https://arxiv.org/abs/2612.24898)
 [![Hugging Face](https://img.shields.io/badge/Models%20%26%20Data-Hugging%20Face-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/collections/gatienc/moss)
-![License](https://img.shields.io/badge/License-Soon-5296e6?style=flat-square)
+[![License](https://img.shields.io/badge/License-DBE%201.0-5296e6?style=flat-square)](LICENSE)
 <br>
 [![Python](https://img.shields.io/badge/Python-3.12+-3776ab?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.12+-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org/)
@@ -17,7 +17,7 @@ Official implementation of **MOSS** for direct super-resolved semantic segmentat
   <img src="docs/assets/moss_overview.png" alt="MOSS overview: 10 m Sentinel-2 time series to 1 m land-cover predictions with MOSS-Lite and MOSS-Flow on ChesapeakeRSC" width="100%" />
 </p>
 
-Datasets and trained per-dataset checkpoints are available on Hugging Face in the [MOSS collection](https://huggingface.co/collections/gatienc/moss) (checkpoints: [`gatienc/MOSS`](https://huggingface.co/gatienc/MOSS)).
+Explore interactive predictions, sampling trajectories, and side-by-side comparisons on the **[project website & interactive viewer](https://gatien.chenu.me/moss/)**, read the [paper on arXiv](https://arxiv.org/abs/2612.24898), or download datasets and trained per-dataset checkpoints from the [MOSS Hugging Face collection](https://huggingface.co/collections/gatienc/moss) (checkpoints: [`gatienc/MOSS`](https://huggingface.co/gatienc/MOSS)).
 
 ---
 
@@ -136,7 +136,9 @@ uv run ty check
 
 ## License
 
-Coming soon.
+This repository and the released MOSS checkpoints are licensed under the **[Don't Be Evil License (DBE) v1.0](LICENSE)** (based on Ai2's OlmoEarth Artifact License), which permits open use and modification while prohibiting military/defense/surveillance and extractive-industry uses.
+
+Portions derived from third-party open-source projects remain under their original MIT licenses; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 ---
 

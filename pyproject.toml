@@ -1,11 +1,14 @@
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "super-resolved-prediction"
 version = "0.0.1"
 description = "Super resolved prediction without pixel reconstruction"
+readme = "README.md"
+license = "LicenseRef-DBE-1.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.12.0",
