@@ -13,6 +13,8 @@ FlowUNetConfig = builds(
     channels="${model.flow_head.channels}",
     base=16,
     num_blocks=4,
+    layers_per_block=1,
+    max_channels=None,
     populate_full_signature=True,
 )
 

@@ -46,6 +46,13 @@ dev = [
     "pytest-env>=1.6.0",
     "pandas-stubs>=3.0.3.260530",
     "pre-commit",
+    "marimo>=0.26.1",
+    "anywidget>=0.11.0",
+]
+download = [
+    "planetary-computer>=1.0.0",
+    "pystac-client>=0.9.1",
+    "tqdm>=4.70.1",
 ]
 slurm = [
     "hydra-submitit-launcher>=1.2.0",

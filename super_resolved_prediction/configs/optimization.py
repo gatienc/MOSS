@@ -2,7 +2,7 @@
 
 from hydra_zen import builds
 from timm.optim import Muon
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR, ReduceLROnPlateau
 
 ## Optimizer & Scheduler
 
@@ -24,6 +24,14 @@ ReduceLROnPlateauSchedulerConfig = builds(
     patience=5,
     threshold=1e-4,
     threshold_mode="abs",
+    zen_partial=True,
+    populate_full_signature=True,
+)
+
+CosineAnnealingSchedulerConfig = builds(
+    CosineAnnealingLR,
+    T_max="${trainer.max_epochs}",
+    eta_min=1e-5,
     zen_partial=True,
     populate_full_signature=True,
 )

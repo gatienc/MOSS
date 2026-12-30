@@ -9,7 +9,7 @@ from super_resolved_prediction.utils.logging.jsonl_logger import JsonlLogger
 
 WandbLoggerConfig = builds(
     WandbLogger,
-    project="MOSS",
+    project="Morocco-trees",
     name="${run_name}",
     save_dir="${paths.root_dir}",
     offline="${wandb.offline}",

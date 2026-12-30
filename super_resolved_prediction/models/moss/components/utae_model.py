@@ -47,6 +47,7 @@ class UTAEModel(nn.Module):
         s2: Tensor,
         target_size: tuple[int, int],
         temporal_embedding: Tensor,
+        target_doy: Tensor | None = None,
     ) -> Tensor:
         """Encode time series and produce HR logits.
 
@@ -55,14 +56,23 @@ class UTAEModel(nn.Module):
             target_size: (H_target, W_target) for the output.
             temporal_embedding: (B, T) days-since-reference for sinusoidal
                 temporal encoding.
+            target_doy: Optional (B,) target label day-of-year for seasonal FiLM conditioning.
 
         Returns:
             Logits of shape (B, num_classes, H_target, W_target).
         """
-        features = self.get_features(s2, temporal_embedding)
-        return cast(nn.Module, self.seg_head)(features, target_size)
+        features = self.get_features(s2, temporal_embedding, target_doy=target_doy)
+        head = cast(nn.Module, self.seg_head)
+        if target_doy is not None and getattr(head, "doy_film", None) is not None:
+            return head(features, target_size, target_doy=target_doy)
+        return head(features, target_size)
 
-    def get_features(self, s2: Tensor, temporal_embedding: Tensor) -> Tensor:
+    def get_features(
+        self,
+        s2: Tensor,
+        temporal_embedding: Tensor,
+        target_doy: Tensor | None = None,
+    ) -> Tensor:
         """Return (B, utae_decoder_widths[0], H', W') decoder features on the encoder's output
         grid.
 
@@ -73,6 +83,7 @@ class UTAEModel(nn.Module):
         Args:
             s2: (B, T, C, H, W) time series.
             temporal_embedding: (B, T) days-since-reference.
+            target_doy: Optional (B,) target acquisition day-of-year for LTAE conditioning.
         """
         B, T, C, H, W = s2.shape
         h_up = -(-H // self._min_size) * self._min_size
@@ -81,6 +92,8 @@ class UTAEModel(nn.Module):
         if (h_up, w_up) != (H, W):
             x = F.pad(s2.reshape(B * T, C, H, W), (0, w_up - W, 0, h_up - H), mode="replicate")
             x = x.reshape(B, T, C, h_up, w_up)
-        features = self.encoder(x, temporal_embedding=temporal_embedding)
+        features = self.encoder(
+            x, temporal_embedding=temporal_embedding, target_doy=target_doy
+        )
         scale = self.encoder.output_scale
         return features[..., : round(H * scale), : round(W * scale)]

@@ -153,6 +153,8 @@ class MOSS(UTAE):
         fine_repetitions: int = 1,
         fine_scale: float = 2.0,
         registration: Registration = "none",
+        ltae_target_doy_query: bool = False,
+        ltae_target_doy_rel_bias: bool = False,
     ) -> None:
         assert len(utae_encoder_widths) == len(utae_decoder_widths)
         if utae_encoder_repetitions is None:
@@ -174,6 +176,8 @@ class MOSS(UTAE):
             padding_mode,
             [fine_repetitions, *utae_encoder_repetitions],
             utae_decoder_repetitions,
+            ltae_target_doy_query=ltae_target_doy_query,
+            ltae_target_doy_rel_bias=ltae_target_doy_rel_bias,
         )
         self.output_scale = Fraction(fine_scale).limit_denominator(100)
         assert abs(self.output_scale - fine_scale) < 1e-9, f"fine_scale={fine_scale} is not simple"

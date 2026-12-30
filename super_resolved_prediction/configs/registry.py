@@ -21,6 +21,7 @@ from .datasets.flairhub import (
     MOSSLiteFlairhubLandCoverModelConfig,
 )
 from .datasets.geosr import register_geosr
+from .datasets.morocco import register_morocco
 from .datasets.pastis import (
     MOSSFlowPastisModelConfig,
     MOSSLitePastisModelConfig,
@@ -48,6 +49,7 @@ from .losses import (
     SegmentationKLLossConfig,
 )
 from .optimization import (
+    CosineAnnealingSchedulerConfig,
     MuonOptimizerConfig,
     ReduceLROnPlateauSchedulerConfig,
 )
@@ -123,6 +125,7 @@ store(MuonOptimizerConfig, name="muon", group="optimizer")
 
 # Scheduler configs
 store(ReduceLROnPlateauSchedulerConfig, name="reduce_on_plateau", group="scheduler")
+store(CosineAnnealingSchedulerConfig, name="cosine", group="scheduler")
 store(
     FlowReduceLROnPlateauSchedulerConfig,
     name="flow_reduce_on_plateau",
@@ -199,6 +202,7 @@ store(
 )
 
 register_geosr(store)
+register_morocco(store)
 
 # Main configs
 store(TrainConfig, name="train")

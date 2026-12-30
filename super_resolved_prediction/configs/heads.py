@@ -22,5 +22,8 @@ DirectHeadConfig = make_config(
         feature_dim="${model.encoder.utae_decoder_widths[0]}",
         num_classes="${model.num_classes}",
         last_refine_hidden_dim=[64, 32],
+        norm="batch",
+        use_target_doy_film=False,
+        feature_dropout=0.0,
     ),
 )

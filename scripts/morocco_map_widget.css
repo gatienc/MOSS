@@ -1,0 +1,79 @@
+.morocco-map-root {
+  position: relative;
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid #d1d5db;
+  background: #1a1f24;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+
+.morocco-map-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.morocco-map-toolbar {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #111827;
+  border: 1px solid #d1d5db;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  font-size: 12px;
+}
+
+.morocco-map-badge {
+  font-weight: 700;
+  color: #dc2626;
+}
+
+.morocco-map-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.morocco-map-btn:hover {
+  background: #e2e8f0;
+}
+
+.morocco-map-root .leaflet-popup-content {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+@media (prefers-color-scheme: dark) {
+  .morocco-map-root {
+    border-color: #374151;
+  }
+  .morocco-map-toolbar {
+    background: rgba(17, 24, 39, 0.92);
+    color: #f3f4f6;
+    border-color: #374151;
+  }
+  .morocco-map-badge {
+    color: #f87171;
+  }
+  .morocco-map-btn {
+    background: #1f2937;
+    color: #f3f4f6;
+    border-color: #4b5563;
+  }
+  .morocco-map-btn:hover {
+    background: #374151;
+  }
+}

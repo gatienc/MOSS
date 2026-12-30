@@ -120,6 +120,7 @@ venv.bak/
 .mypy_cache/
 .dmypy.json
 dmypy.json
+__marimo__/
 
 # Pyre type checker
 .pyre/

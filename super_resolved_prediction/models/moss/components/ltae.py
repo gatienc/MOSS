@@ -4,6 +4,7 @@ Ported from https://github.com/VSainteuf/utae-paps (MIT License).
 """
 
 import copy
+import math
 
 import numpy as np
 import torch
@@ -68,6 +69,8 @@ class LTAE2d(nn.Module):
         d_model: int = 256,
         T: int = 1000,
         return_att: bool = False,
+        target_doy_query: bool = False,
+        target_doy_rel_bias: bool = False,
     ) -> None:
         super().__init__()
         if mlp is None:
@@ -76,6 +79,9 @@ class LTAE2d(nn.Module):
         self.mlp_config = copy.deepcopy(mlp)
         self.return_att = return_att
         self.n_head = n_head
+        self.d_k = d_k
+        self.target_doy_query = target_doy_query
+        self.target_doy_rel_bias = target_doy_rel_bias
 
         if d_model is not None:
             self.d_model = d_model
@@ -88,6 +94,25 @@ class LTAE2d(nn.Module):
         self.temporal_embedding = TemporalEmbedding(self.d_model // n_head, T=T, repeat=n_head)
 
         self.attention_heads = MultiHeadAttention(n_head=n_head, d_k=d_k, d_in=self.d_model)
+        self.doy_freqs: torch.Tensor
+        self.register_buffer(
+            "doy_freqs",
+            torch.tensor([1.0, 2.0], dtype=torch.float32) * (2.0 * math.pi / 365.25),
+            persistent=False,
+        )
+        self.target_query_mlp: nn.Sequential | None = None
+        if target_doy_query:
+            q_out = nn.Linear(32, n_head * d_k)
+            nn.init.zeros_(q_out.weight)
+            nn.init.zeros_(q_out.bias)
+            self.target_query_mlp = nn.Sequential(nn.Linear(4, 32), nn.SiLU(), q_out)
+
+        self.rel_bias_mlp: nn.Sequential | None = None
+        if target_doy_rel_bias:
+            b_out = nn.Linear(32, n_head)
+            nn.init.zeros_(b_out.weight)
+            nn.init.zeros_(b_out.bias)
+            self.rel_bias_mlp = nn.Sequential(nn.Linear(4, 32), nn.SiLU(), b_out)
         self.in_norm = nn.GroupNorm(num_groups=n_head, num_channels=self.in_channels)
         self.out_norm = nn.GroupNorm(num_groups=n_head, num_channels=mlp[-1])
 
@@ -108,6 +133,7 @@ class LTAE2d(nn.Module):
         x: torch.Tensor,
         temporal_embedding: torch.Tensor | None = None,
         pad_mask: torch.Tensor | None = None,
+        target_doy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         """Forward pass of the LTAE.
 
@@ -115,6 +141,7 @@ class LTAE2d(nn.Module):
             x: Input tensor of shape (B, T, C, H, W).
             temporal_embedding: Day-of-year positions of shape (B, T).
             pad_mask: Boolean mask of shape (B, T), True for padded positions.
+            target_doy: Optional target acquisition day-of-year of shape (B,).
 
         Returns:
             If return_att is True: (output of shape (B, C_out, H, W), attention masks).
@@ -149,7 +176,42 @@ class LTAE2d(nn.Module):
             te = te.permute(0, 2, 3, 1).contiguous().view(sz_b * h * w, seq_len)
             out = out + self.temporal_embedding(te)
 
-        out, attn = self.attention_heads(out, pad_mask=pad_mask_expanded)
+        query_offset: torch.Tensor | None = None
+        if self.target_query_mlp is not None and target_doy is not None:
+            td = target_doy.reshape(sz_b).to(device=out.device, dtype=torch.float32)
+            freqs = self.doy_freqs.to(device=out.device, dtype=torch.float32)
+            ang = td[:, None] * freqs[None, :]  # (B, 2)
+            emb = torch.cat((torch.sin(ang), torch.cos(ang)), dim=-1).to(dtype=out.dtype)
+            dq = self.target_query_mlp(emb).view(sz_b, self.n_head, self.d_k)  # (B, H, d_k)
+            query_offset = (
+                dq.permute(1, 0, 2)
+                .unsqueeze(2)
+                .expand(self.n_head, sz_b, h * w, self.d_k)
+                .reshape(self.n_head, sz_b * h * w, self.d_k)
+            )
+
+        attn_bias: torch.Tensor | None = None
+        if (
+            self.rel_bias_mlp is not None
+            and target_doy is not None
+            and temporal_embedding is not None
+        ):
+            td = target_doy.reshape(sz_b, 1).to(device=out.device, dtype=torch.float32)
+            te_f = temporal_embedding.to(device=out.device, dtype=torch.float32)  # (B, T)
+            freqs = self.doy_freqs.to(device=out.device, dtype=torch.float32)
+            ang = (te_f - td)[:, :, None] * freqs[None, None, :]  # (B, T, 2)
+            emb = torch.cat((torch.sin(ang), torch.cos(ang)), dim=-1).to(dtype=out.dtype)
+            bias = self.rel_bias_mlp(emb)  # (B, T, n_head)
+            attn_bias = (
+                bias.permute(2, 0, 1)
+                .unsqueeze(2)
+                .expand(self.n_head, sz_b, h * w, seq_len)
+                .reshape(self.n_head * sz_b * h * w, seq_len)
+            )
+
+        out, attn = self.attention_heads(
+            out, pad_mask=pad_mask_expanded, query_offset=query_offset, attn_bias=attn_bias
+        )
 
         out = out.permute(1, 0, 2).contiguous().view(sz_b * h * w, -1)  # concat heads
         out = self.dropout(self.mlp(out))
@@ -191,13 +253,19 @@ class MultiHeadAttention(nn.Module):
         self.attention = ScaledDotProductAttention(temperature=float(np.sqrt(d_k)))
 
     def forward(
-        self, v: torch.Tensor, pad_mask: torch.Tensor | None = None
+        self,
+        v: torch.Tensor,
+        pad_mask: torch.Tensor | None = None,
+        query_offset: torch.Tensor | None = None,
+        attn_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute multi-head attention.
 
         Args:
             v: Value tensor of shape (N, seq_len, d_in).
             pad_mask: Boolean mask of shape (N, seq_len), True for padded positions.
+            query_offset: Optional per-position query offset of shape (n_head, N, d_k).
+            attn_bias: Optional pre-softmax attention logit bias of shape (n_head * N, seq_len).
 
         Returns:
             Tuple of (output tensor of shape (n_head, N, d_in//n_head),
@@ -208,7 +276,10 @@ class MultiHeadAttention(nn.Module):
 
         # expand, not a stack of sz_b copies: a Python loop over the pixels fixes the batch size
         # in a compiled graph and makes the graph grow with it.
-        q = self.Q.unsqueeze(1).expand(n_head, sz_b, d_k).reshape(-1, d_k)  # (n*b) x d_k
+        q_base = self.Q.unsqueeze(1).expand(n_head, sz_b, d_k)
+        if query_offset is not None:
+            q_base = q_base + query_offset
+        q = q_base.reshape(-1, d_k)  # (n*b) x d_k
         k = self.fc1_k(v).view(sz_b, seq_len, n_head, d_k)
         k = k.permute(2, 0, 1, 3).contiguous().view(-1, seq_len, d_k)  # (n*b) x seq x d_k
 
@@ -216,7 +287,7 @@ class MultiHeadAttention(nn.Module):
             pad_mask = pad_mask.repeat((n_head, 1))
 
         v = torch.stack(v.split(v.shape[-1] // n_head, dim=-1)).view(n_head * sz_b, seq_len, -1)
-        output, attn = self.attention(q, k, v, pad_mask=pad_mask)
+        output, attn = self.attention(q, k, v, pad_mask=pad_mask, attn_bias=attn_bias)
 
         attn = attn.view(n_head, sz_b, 1, seq_len)
         attn = attn.squeeze(dim=2)
@@ -248,6 +319,7 @@ class ScaledDotProductAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         pad_mask: torch.Tensor | None = None,
+        attn_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute scaled dot-product attention.
 
@@ -256,12 +328,15 @@ class ScaledDotProductAttention(nn.Module):
             k: Key tensor of shape (N, seq_len, d_k).
             v: Value tensor of shape (N, seq_len, d_v).
             pad_mask: Boolean mask of shape (N, seq_len).
+            attn_bias: Optional pre-softmax logit bias of shape (N, seq_len).
 
         Returns:
             Tuple of (output, attention weights).
         """
         attn = torch.matmul(q.unsqueeze(1), k.transpose(1, 2))
         attn = attn / self.temperature
+        if attn_bias is not None:
+            attn = attn + attn_bias.unsqueeze(1)
         if pad_mask is not None:
             attn = attn.masked_fill(pad_mask.unsqueeze(1), -1e3)
         attn = self.softmax(attn)

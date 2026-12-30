@@ -51,6 +51,10 @@ TrainConfig = make_config(
     # validation keeps the module's.
     test_sampling={},
     ckpt_path=None,
+    # Optional warm-start checkpoint for transfer learning (encoder / head weights only; ignored
+    # when resuming a run with ``ckpt_path``).
+    pretrained_ckpt_path=None,
+    pretrained_scope="encoder_and_refine",
     # A resume keeps the checkpoint's run and W&B ids; false starts a new run from the weights.
     continue_run=True,
     seed=2324,

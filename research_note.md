@@ -1,0 +1,151 @@
+# Morocco Tree-Crown MOSS — Research Notes
+
+Chronological log of experiments adapting Open-Canopy-pretrained **MOSS** (U-TAE + Discrete Flow Matching) to super-resolved tree-crown segmentation in Morocco (`10 m` Sentinel-2 L2A time series → `1.5 m` / `0.5 m` tree masks). All quantitative comparisons below are evaluated on **Fold 1** (`20` held-out `2017–2024` blocks, `434.8 ha`, `9.34%` canopy cover) using `euler` with `20` steps unless noted.
+
+---
+
+## 2026-12-22
+
+### Dataset Audit, Sentinel-2 Download & 5-Fold Spatial Split
+- **Dataset:** `morocco_train_20261112_split.zip` contains **144 unique annotated blocks** (dropped exact duplicate empty bounds `b0098`, `b0102` after normalizing reversed polygon winding) totaling `24.8 km²` (`2,480 ha`) in `ESRI:102022`.
+- **Imagery provenance:** Intersecting `Morocco_102022_GE01-QB02-WV02-WV03_merged_cutlines.gpkg` matched `100%` of blocks (`0.5 m` Maxar VHR: WV03/WV02/GE01/QB02). Breakdown: `95` blocks in `2017–2024` (`87.7%` area), `30` in May 2015 (`7.0%`, clamped to `2015-07-01..2016-06-30`, `+56 d` offset), `19` in `2008–2013` (`5.3%`, excluded from train via `max_train_temporal_offset_days=90`).
+- **S2 download & grid:** Downloaded 1-year trailing L2A 10-band cubes (`5,028` frames, `1.7 GB`) with `320 m` context padding (`min` grid `67×68` S2 px). Choosing `patch_size_s2=60` (`600×600 m`) fits all 144 blocks and yields clean target grids divisible by 16 at both `1.5 m` (`400×400`) and `0.5 m` (`1200×1200`).
+- **CV design:** `15 km` single-linkage spatial clustering into 5 area-balanced folds (`~435 ha`/fold) over `2017–2024` blocks; pre-2017 blocks assigned `fold = -1` (train-only).
+- **Transfer from Open-Canopy:** Imported Jean Zay checkpoint `58306711/epoch_076.ckpt`. Needed a fallback unpickler for legacy metadata classes and direct `nn.Module.load_state_dict(..., strict=False)` to load `encoder.*` (`149` tensors) cleanly into `MOSSFlowLitModule`.
+
+### Stage 1 MOSS-Lite & Sampler Diagnosis
+- **`nbjn6fyn` (`morocco_moss_lite`, `1.5 m`):** *What failed:* Monitoring `val/f1` at threshold `0.5` killed LR at epoch 6 and early-stopped at epoch 22 (`val/f1 ≈ 0.001`). On scattered `3 m` trees (`~9%` cover), pixelwise BCE produces calibrated but low soft probabilities (`mean p = 9.58%` vs GT `9.53%`), so thresholding at `0.5` collapses recall (`0.008`).
+- **Fix:** Switched checkpoint/scheduler/early-stopping monitors to smooth `val/loss` (Lite) and `val/flow_loss` (Flow/Joint).
+- **`pjyslqti` (`morocco_moss_joint`, `epoch_093.ckpt`, `val/flow_loss=0.2083`):** Discrete flow matching immediately solved the threshold collapse. However, a sampler sweep showed that `corrector` (`strength=10`, `10` steps) over-smoothed scattered `3 m` crowns into merged white blobs (`Chamfer 6.00 m`, `KID 0.0245`). Switching to plain **`euler-20`** eliminated the blobs (`Chamfer 4.83 m`, `KID 0.0018`, global canopy `9.34%` vs `9.35%` GT).
+
+### Stage 2 Discrete Flow Ablations (2-class, `1.5 m`)
+- **`qljx0cl2` (`morocco_moss_joint_ema`, `epoch_101.ckpt`) — Best overall baseline:** Adding weight EMA (`0.999`), gentle encoder LR (`utae_lr=2e-4`), capped crops per giant block (`max_train_crops_per_block=8`), and `max_train_temporal_offset_days=90` pushed `val/flow_loss` down to `0.2018`. On `euler-20` (`K=8` draws): Pixel Tree F1 `0.1358`, tile canopy `MAE 6.28% / bias +0.01% / R² 0.431`, block canopy `R² 0.241`, multi-scale `10/25/50 m` `SSR = 0.89/0.88/0.87` and `FSS(ens) = 0.524/0.763/0.869`, Chamfer `4.32 m`.
+- **`uwoq66p0` (`morocco_moss_flow` + EMA, no `joint_lite`, `epoch_135.ckpt`):** *What didn't work:* Removing the auxiliary MOSS-Lite head matched single-draw pixel F1 (`0.1358`) but collapsed cross-tile canopy calibration (`tile R² = -0.117`). **Conclusion:** `joint_lite` is essential to anchor canopy-density features across blocks.
+- **`hust2vsf` (`morocco_moss_joint_ema` + `share_last_refine=true`, `epoch_145.ckpt`):** *What didn't work:* Sharing `last_refine` convs between Lite and Flow slightly degraded both `val/flow_loss` (`0.2066` vs `0.2018`) and tile canopy `R²` (`0.307` vs `0.405`). Kept `share_last_refine=false`.
+
+---
+
+## 2026-12-27
+
+### Qualitative Results Viewer & Calibrated S2 Animation
+- Built `notebooks/morocco_results_viewer.py` with live stochastic resampling (`sample_tile_live` from cached encoder conditioning, `~130 ms`/click on GPU) and consolidated `notebooks/01_morocco_dataset_overview.py` into the `MOSS.marocco-trees` worktree.
+- **What didn't work initially:** Per-channel, per-frame 2–98% percentile stretching turned warm ochre Moroccan soil blue/gray, muted green crowns, and flickered wildly on cloudy frames. Also, putting the S2 frame slider inside one giant Matplotlib cell caused multi-second lag on every tick.
+- **What worked:** Replaced percentile stretch with a **fixed L2A reflectance scale** shared across bands and dates (`150–3500` DN for True Color RGB, `150–4500` DN for NIR-R-G), decoupled all notebook tabs into separate Marimo cells, and built `S2LiveViewerWidget` (`anywidget` + binary `Uint8Array` `<canvas>`) for 60 fps browser-side looping animation with cloud-frame skipping and a synchronized 4-panel hover crosshair.
+
+---
+
+## 2026-12-28
+
+### Probabilistic & Spatial Verification Suite (`scripts/eval_morocco.py`)
+- Added **fair (unbiased finite-ensemble) CRPS**, **Fortin et al. (2014) Spread–Skill Ratio (SSR)**, **multi-scale `10/25/50 m` FSS**, **connected-component & 3-class separated crown counts**, and **Boundary Chamfer-L1** (`K=8` draws).
+- **Key diagnostic on `qljx0cl2`:** Local scales (`10–50 m`) are nearly textbook-calibrated (`SSR = 0.87–0.89`), while tile/block scale is underdispersed (`SSR = 0.29`) because all `K` draws share the same deterministic encoder conditioning `cond` (spatial placement noise averages out over `600 m`, leaving epistemic biome bias). Train vs val curves also revealed strong overfitting (`ep 100`: `train/flow_loss = 0.118` vs `val/flow_loss = 0.202`, `train/lite = 0.171` vs `val/lite = 0.360`; trained with `weight_decay = 0.0` and no spectral augmentation).
+
+### 3-Class Discrete Flow (`bg / outer / inner`), Geosampling & From-Scratch (`1.5 m`)
+- Rasterized per-crown 3-class labels (`1.0 m` inward crown buffer → `63.9%` of Fold-1 crowns have an inner core; `90.68% bg / 5.42% outer / 3.91% inner` at `1.5 m`) and implemented area-weighted random geosampling (`area^0.5` + full-inclusion shifts for small blocks).
+- **`8eqqhh8q` (3-class + geosampling, Open-Canopy init, `epoch_097.ckpt`):**
+  - *What worked:* Geosampling boosted `MOSS-Lite E[p]` canopy `R²` (`tile 0.260 → 0.317`, `block 0.000 → 0.157`).
+  - *What didn't work:* Discrete flow underpredicted canopy (`bias = -4.77%`), dropped Tree F1 (`0.1358 → 0.1080`), tile `R²` (`0.431 → 0.133`), and `25 m` `SSR` (`0.882 → 0.484`). Testing `argmax_last=False` gave `-4.68%` bias, ruling out final-step argmax suppression.
+- **`jvqzfmrg` (3-class, no geosampling, `epoch_145.ckpt`):** *What we learned:* Isolating 3-class against `qljx0cl2` (identical sampling) confirmed the `-4.16%` canopy bias and `0.1045` F1 come from **3-class itself at `1.5 m`** (splitting a sparse 9% tree class into `outer`/`inner` rings that `10 m` S2 cannot localize weakens the flow's tree-vs-bg margin). Between the two 3-class runs, geosampling (`8eqqhh8q`) clearly beat no-geosampling (`jvqzfmrg`) on `val/flow_loss` (`0.2369` vs `0.2465`), F1, and tile/block canopy R² & CRPS.
+- **`y40ks68y` (3-class + geosampling, from scratch, `utae_lr=1e-3`, `norm_stats=morocco`, `epoch_094.ckpt`):**
+  - *What worked:* Eliminated the `-4.8%` bias (`-0.81%`), boosted `Ens>=0.5` F1 (`0.038 → 0.068`), and dramatically improved tree/crown counting (`tile count R² 0.720 → 0.918`, `fCRPS 141 → 84`, `block count R² = 0.977`).
+  - *What didn't work:* Worse `val/flow_loss` (`0.2571` vs `0.2369`), Lite canopy `R²` (`0.266` vs `0.317`), and all `10/25/50 m` CRPS & FSS — confirming Open-Canopy pretraining still helps spatial canopy density generalization.
+
+### Native `0.5 m` GSD 3-Class Training (`jn2m35qe`)
+- **`jn2m35qe` (3-class + geosampling, Open-Canopy init, `target_gsd=0.5`, `patch_size_s2=40` → `800×800`, `epoch_191.ckpt`, 1h 28m on 2× RTX 5000 Ada):**
+  - *What worked:* **Best tree counting of any run** — per-block CC count reached **`R² = 0.998`, `MAE = 88.1`, `fCRPS = 73.9`, `SSR = 0.449`** (`16,806` pred vs `17,153` GT, `-2%` error); `inner_tree` F1 (`0.047`) and MOSS-Lite F1 (`0.2139`) beat all `1.5 m` 3-class runs.
+  - *What didn't work:* Block canopy `R²` collapsed (`-0.884`, `bias = -6.02%`) and Chamfer worsened (`5.82 m`), likely from shrinking S2 context (`600 m → 400 m`), small per-GPU batch (`4`) hurting BatchNorm in `ProgressiveUpsampleHead`, and the `3×` smaller metric receptive field of `FlowUNet` at `0.5 m`.
+
+### Target Acquisition-Date Conditioning (`TargetDoyFiLM`, `6ziud1vt`)
+- Added a zero-init 2-harmonic `sin/cos(target_doy)` residual AdaLN/FiLM module right after bilinear upsampling (`x + LN(x)*gamma + beta`, shared by Lite & Flow heads) using each block's VHR `acquisition_date` from `manifest.json`.
+- **`6ziud1vt` (2-class `1.5 m` + `TargetDoyFiLM`, `epoch_127.ckpt`):**
+  - *What worked:* **Big jump in pixel localization & counts** — Pixel Tree F1 **`0.1581`** (+16.4% over `qljx0cl2`'s `0.1358`), `Ens>=0.5` F1 **`0.1195`** (+65%), `10 m` `FSS(ens)` **`0.551`** & `SSR = 0.961`, tile tree count `R² = 0.902` (`15,629` vs `15,530` GT), block count `R² = 0.992`, Chamfer **`4.30 m`**.
+  - *What didn't work:* Unweighted tile/block canopy `R²` dropped (`-0.159 / -0.482` vs `+0.431 / +0.241`). Because only 3–6 training blocks exist in Aug/Sep/Feb and `weight_decay = 0.0`, the additive FiLM shift overfit date-level canopy priors on the sparse training months.
+
+### Regularization & S2 Spectral/Temporal Augmentations (`nh467ys3`)
+- **`nh467ys3` (`qljx0cl2` + `weight_decay=1e-2`, `feature_dropout=0.1`, radiometric S2 gain/noise jitter, cloud filtering `med B02 > 2500`, variable `T ∈ [12, 32]`, `epoch_261.ckpt`):**
+  - *What worked:* Prevented early overfitting (kept improving until epoch 261), boosted Pixel Tree F1 **`0.1448`** (`Ens>=0.5` **`0.1184`** vs `0.0723`), improved tile/block tree count (`R² 0.887 / 0.985`, `fCRPS 95.4 / 134.9`), and set a new best Boundary Chamfer-L1 (**`4.28 m`**).
+  - *What didn't work:* Tile/block canopy `R²` dropped (`0.072 / -0.198` vs `qljx0cl2`'s `0.431 / 0.241`), `Lite E[p]` `R²` fell to `-0.058`, and multi-scale `10/25/50 m` `FSS(ens)` dropped (`0.477/0.702/0.835` vs `0.524/0.763/0.869`). Independent per-band reflectance gain jitter (`±4%`) perturbs sensitive Red/NIR ratios on semi-arid sparse canopy, and Muon `weight_decay=1e-2` pulls pretrained Open-Canopy weights toward zero. Reverted to clean `qljx0cl2` as base for subsequent ablations.
+
+### Higher Encoder LR + Cosine Schedule (`a0xzcfhk`)
+- **`a0xzcfhk` (`qljx0cl2` + `utae_lr=5e-4`, `CosineAnnealingLR(T_max=180, eta_min=1e-5)`, `epoch_176.ckpt`):**
+  - *What worked:* Improved `Lite E[p]` canopy `R²` (`0.260/0.000 → 0.297/0.073`) and tile/block tree count (`R² 0.837/0.973 → 0.898/0.985`, `fCRPS 110 → 91`).
+  - *What didn't work:* Degraded the discrete flow head (`F1 0.1358 → 0.1171`, tile canopy `bias = -3.40%`, `R² 0.431 → 0.066`, `25 m FSS 0.763 → 0.674`, `SSR 0.882 → 0.587`, Chamfer `4.51 m`). Because `joint_lite` holds `w_flow` low until epoch 50 while `CosineAnnealingLR` decays LR from epoch 1, `FlowUNet` receives a reduced LR right when `w_flow` reaches `0.9` — whereas `flow_reduce_on_plateau` intentionally delays LR decay until after the joint transition.
+
+### Conditioning Dropout & Classifier-Free Guidance (`ab16blko`)
+- **`ab16blko` (`qljx0cl2` + `cond_drop_prob=0.1`, `epoch_234.ckpt`, `val/flow_loss=0.2030`):** Swept `guidance_scale w ∈ {1.0, 1.3, 1.6, 2.0}` at eval time (`euler-20`, `K=8`):
+  - *What worked:* Increasing `w` monotonically recovered conditional alignment — `F1`: `0.0968 → 0.1135 → 0.1225 → 0.1305`, `25 m FSS(ens)`: `0.555 → 0.641 → 0.684 → 0.711`, `tile fCRPS`: `7.30% → 6.84% → 6.57% → 6.34%`, and set an **all-time best Boundary Chamfer-L1 of `4.11 m`** at `w = 2.0` (`pred→GT 4.11 m`, `GT→pred 4.10 m`).
+  - *What didn't work:* Training with `10%` unconditional dropout hurt unguided (`w = 1.0`) recall (`0.070`) and canopy calibration (`tile R² = 0.235` vs `qljx0cl2`'s `0.431`). Pushing `w = 2.0` traded away ensemble spread (`tile SSR 0.207 → 0.115`) and speckled isolated pixels (`Tree CCs 13,783 → 22,651` vs `15,530` GT), remaining behind `qljx0cl2` on F1 (`0.1358`), canopy R² (`0.431`), multi-scale FSS (`0.763`), and multi-scale SSR (`0.88`).
+
+### Binary `MOSS-Lite` + 3-Class `FlowUNet` & the `pretrained_scope` Confounder (`6kaa4ss9`, `k2sxxqxw`)
+- **Diagnosis of why 3-class lagged 2-class:** Comparing `qljx0cl2` (`tile R² = +0.431`) against all Dec 27–28 runs (`8eqqhh8q` through `ab16blko`) uncovered a major confounder: `qljx0cl2`, `pjyslqti`, and `hust2vsf` used **`pretrained_scope=encoder_and_refine`** (`149` UTAE encoder + `14` `last_refine` BatchNorm/Conv tensors), whereas every Dec 27–28 run accidentally passed `pretrained_scope=encoder` (leaving `last_refine` randomly initialized at a tiny `2e-4` LR and warping the encoder during the 50-epoch `joint_lite` transition).
+- **`6kaa4ss9` (3-class + Binary Lite + GroupNorm + `pretrained_scope=encoder`, `epoch_104.ckpt`):** Switching `joint_lite` to binary BCE (`binary_target=True`) without `encoder_and_refine` (and swapping BatchNorm for GroupNorm) still degraded badly (`Lite R² = +0.129 / -0.093`, Flow `tile R² = +0.006`, `bias = -5.53%`, `F1 = 0.1011`, `25 m FSS = 0.601`, Chamfer `5.03 m`).
+- **`k2sxxqxw` (3-class + Binary Lite + BatchNorm + `SyncBatchNorm` + `pretrained_scope=encoder_and_refine`, `1.5 m`, `epoch_097.ckpt`):**
+  - *What worked:* Restoring `norm="batch"` + `pretrained_scope=encoder_and_refine` (`163` pretrained tensors) immediately beat `qljx0cl2` on `MOSS-Lite` (**`val/lite/loss = 0.3562`**, **`Lite tile R² = +0.390`**, **`block R² = +0.188`** vs `qljx0cl2`'s `+0.260 / 0.000`), and jumped far ahead of every prior 3-class run on the Flow head: `val/flow_loss = 0.2323`, Pixel Tree F1 **`0.1129`**, tile canopy **`R² = +0.255`** (`fCRPS = 6.56%`), block canopy **`R² = +0.008`** (first positive 3-class block R²), `10/25/50 m` `FSS(ens) = 0.451 / 0.686 / 0.792`, `fCRPS = 6.42% / 4.60% / 3.57%`, Boundary Chamfer **`4.43 m`**, and block count correlation `r = 0.999`.
+  - *Remaining 3-class `1.5 m` limitation:* Despite stronger encoder conditioning than `qljx0cl2`, the `1.5 m` 3-class `FlowUNet` still exhibits `-4.88%` canopy bias (`tile R² = +0.255` vs `qljx0cl2`'s `+0.431`) and fragments small crowns into `24,852` CCs (`+266`/tile) because a `3 m` crown is only `~4` pixels at `1.5 m`.
+  - *Note on prior Dec 27–28 ablations:* Because `6ziud1vt` (`TargetDoyFiLM`), `nh467ys3` (Reg/Aug), `a0xzcfhk` (Cosine), `ab16blko` (CFG), and `jn2m35qe` (`0.5 m`) all used `pretrained_scope=encoder`, their canopy `R²` drops were partially confounded by the randomly initialized `last_refine`.
+
+### Native `0.5 m` Default Verification (`8o976xv2`) — New Overall Best Model
+- **`8o976xv2` (`morocco_moss_joint_3class_binlite_05m_ema`, `patch_size_s2=60` → `1200×1200`, `eff_bs=24`, `pretrained_scope=encoder_and_refine`, `SyncBatchNorm`, `epoch_153.ckpt`, `2h32m` on 2× RTX 5000 Ada):**
+  - *What worked (breakthrough across the board):* Combining `0.5 m` native resolution (`600 m` context), Binary `MOSS-Lite`, 3-class `FlowUNet`, `geosampling=True`, and `pretrained_scope=encoder_and_refine` resolved the `1.5 m` 3-class recall/bias collapse (`val/flow_loss = 0.1396`, `P = 0.1352 / R = 0.1353`, `F1 = 0.1353`, `outer = 0.0812 / inner = 0.0558`) and **beat even 2-class `qljx0cl2` (`1.5 m`) on almost every spatial & probabilistic metric**:
+    - **Canopy % MAE & fair CRPS (all-time best):** tile **`MAE = 5.99%` / `fCRPS = 5.14%`** (`R² = +0.346`, `bias = -1.67%`), block **`MAE = 9.45%` / `fCRPS = 8.12%`** (`R² = +0.132`) — vs `qljx0cl2`'s `6.28% / 5.34%` tile and `9.67% / 8.27%` block, and `+1.016` block `R²` over `jn2m35qe` (`-0.884`).
+    - **Multi-scale `25 m` & `50 m` (all-time best):** `25 m` **`fCRPS = 4.19%`, `RMSE = 8.46%`, `FSS(draw/ens) = 0.697 / 0.768`**, `50 m` **`fCRPS = 2.82%`, `RMSE = 5.74%`, `FSS(draw/ens) = 0.840 / 0.878`** (beating `qljx0cl2` across all four), with local `SSR = 0.80 / 0.75 / 0.69`.
+    - **Boundary Chamfer-L1 (all-time best, first sub-4 m):** **`3.98 m`** (`pred→GT = 4.17 m`, `GT→pred = 3.79 m`, vs `4.32 m` `qljx0cl2` and `5.82 m` `jn2m35qe`).
+  - *Remaining caveat & visual diagnosis:* Inspecting `8o976xv2` at 1:1 `150 m` and full `600 m` revealed **2× too many tiny yellow-only (`outer_tree`) confetti dots** (`n = 11,715` vs `5,818` GT on first 5 tiles; median crown `6.2 m²` vs `11.0 m²` GT; `p90 = 30.5` vs `70.2 m²`; `outer = 7.1% / inner = 3.0%` vs `5.6% / 4.6%` GT) and speckled empty clearings. Root cause: `FlowUNet` (`num_blocks=4`, stride `8`, RF `~40 px`) had a `60 m` RF at `1.5 m` (`qljx0cl2`), which shrank `3×` to only **`20 m`** (`2` S2 px) at `0.5 m` — too myopic to form full `10–70 m²` crowns or clearings. Sprinkling 2× tiny dots preserved `25/50 m` canopy fraction (improving FSS/fCRPS) and artificially lowered `GT→pred` Chamfer (`3.79 m`) while looking visually noisy. Added crown-size distribution metrics (`median`, `p90`, count ratio, `W1(log10 area)`, `outer/inner` ratio) to `scripts/eval_morocco.py` and fixed `s2_live_viewer_widget` CSS to avoid 4:1 nearest-neighbor aliasing on full `1200×1200` views.
+
+---
+
+## 2026-12-29
+
+### Deeper `FlowUNet` (`num_blocks=6`, RF `~90 m`) at Native `0.5 m` (`60zpgg44`)
+- **`60zpgg44` (`morocco_moss_joint_3class_binlite_05m_ema`, `FlowUNet num_blocks=6, max_channels=128` → `5.56M` FlowUNet params, stride `32`, RF `~90 m`, `epoch_093.ckpt`, `1h52m` on 2× RTX 5000 Ada):**
+  - *What worked (morphology & visuals):* Extending the receptive field from `~20 m` to `~90 m` **dramatically improved visual quality and crown realism** — clean empty valleys/clearings, far fewer yellow-only flecks, **median crown area `8.5 m²` vs `8.8 m²` GT (`×0.97`, spot-on!)**, crown count ratio improved from `×1.69 → ×1.49` (`tile CC R² -0.468 → +0.129`, `block CC R² 0.280 → +0.592`, `W1(log10) = 0.144`), while retaining strong `50 m FSS(ens) = 0.872` and Boundary Chamfer **`4.23 m`** (still beating `qljx0cl2`'s `4.32 m`).
+  - *What regressed (canopy `R²` via post-ep-50 overfitting):* Up to epoch 50, `60zpgg44` matched `8o976xv2` (`val_flow 0.1477 vs 0.1474`, `val_lite 0.4250 vs 0.4230`), but once `joint_lite` lowered `w_lite` to `0.1`, the `2.3×` larger `5.56M`-param `FlowUNet` (`wd=0.0`) overfit early (`best ep 93`, `val_flow 0.1453` vs `0.1396`) and pulled the shared U-TAE encoder off-calibration (`val_lite 0.425 → 0.446 → 0.452`, dropping `Lite R² +0.317 → +0.039` and Flow canopy `R² +0.346/+0.132 → +0.155/-0.133`).
+  - *Clear next lever:* Keep `num_blocks=6` (`~90 m` RF) while capping channel width to **`max_channels=64`** (`~1.6M` FlowUNet params, leaner than `8o976xv2`!).
+- **`r0tv9ddz` (`morocco_moss_joint_3class_binlite_05m_ema`, `FlowUNet num_blocks=6, max_channels=64` → `2.59M` total params, stride `32`, RF `~90 m`, `joint_lite.end=0.1`, `epoch_224.ckpt`, `3h27m` on 2× RTX 5000 Ada):**
+  - *What worked:* Capping `FlowUNet` width at `64` completely eliminated the early overfitting (`val/flow_loss = 0.1392` — **all-time lowest**, improving smoothly to epoch `224`) and produced our **cleanest qualitative `0.5 m` predictions yet** (razor-sharp empty valleys/clearings, minimal confetti at 1:1 `150 m`, **best `inner_tree` F1 `0.0569`**, **best 3-class `outer/inner` balance `1.98`** vs `2.24` `60zpgg44` / `1.39` GT, **best local 3-class `SSR = 0.842 / 0.817 / 0.753`**, global canopy **`8.99%` vs `9.34%` GT**, `pred→GT` Chamfer **`3.99 m`** / symmetric `4.23 m`, and stronger `Lite R² = +0.181`, tile `MAE = 6.71%`, `fCRPS = 5.85%` than `60zpgg44`).
+  - *Remaining gap vs `qljx0cl2`:* Unweighted tile/block canopy `R²` (`+0.122 / -0.179`, `bias = -4.29%`) still lags `qljx0cl2` (`+0.431 / +0.241`) and `8o976xv2` (`+0.346 / +0.132`) because dense high-canopy blocks are underpredicted while sparse blocks are well-calibrated (`8.99%` global cover), and `med` crown area (`6.2 m²` vs `8.5 m²` `60zpgg44` / `8.8 m²` GT) is slightly smaller than `60zpgg44` (`max_channels=128`).
+
+### Unconfounded `TargetDoyFiLM` + `±10d` Training Jitter (`1.5 m`, `bcyi7ati`)
+- **`bcyi7ati` (`k2sxxqxw` + `head.head.use_target_doy_film=true` + `data.target_doy_jitter_days=10.0`, `pretrained_scope=encoder_and_refine`, `epoch_066.ckpt`, `19m`):**
+  - *What worked (massive localization, calibration & crown-morphology leap over `k2sxxqxw`):*
+    - Pixel Tree F1 **`0.1324`** (`+17.3%` over `k2sxxqxw`'s `0.1129`, `P=0.135 / R=0.130`), `Ens>=0.5` F1 **`0.0683`** (`+126%`), **`inner_tree` F1 `0.0581`** (all-time best), **MOSS-Lite F1 `0.2231`** (all-time best).
+    - Multi-scale `10/25/50 m` `FSS(ens)` jumped **`0.451/0.686/0.792 → 0.510/0.734/0.832`** and `SSR` jumped **`0.65/0.57/0.50 → 0.81/0.75/0.70`**.
+    - **Textbook crown size distribution & counting:** `med = 9.0` vs GT `9.0 m²` (`×1.00`), `p90 = 51.8` vs `67.5 m²` (`×0.77`), `count ×1.13`, **`W1(log10) = 0.063`**, block CC **`R² = 0.964`** (`MAE = 180.7` vs `552.7`), 3-class crown tile **`R² = 0.612`** (vs `-0.010`), and best 3-class pixel share (`outer 5.70% / inner 3.22%`, `out/in = 1.77` vs GT `1.39`, global canopy `8.92%` vs `9.34%` GT).
+  - *Trade-off:* `±10d` jitter + `encoder_and_refine` recovered `+0.338` tile canopy `R²` over the earlier confounded `6ziud1vt` (`-0.159 → +0.179`, `bias -4.88% → -3.45%`), though unweighted tile `R²` (`+0.179` vs `k2sxxqxw`'s `+0.255`) and Chamfer (`4.76 m` vs `4.43 m`) trailed slightly — strong candidate to combine with `r0tv9ddz` at native `0.5 m`!
+
+### Native `0.5 m` `nb6c64` + `TargetDoyFiLM` + `±10d` Jitter (`25rfptbl`)
+- **`25rfptbl` (`r0tv9ddz` + `head.head.use_target_doy_film=true` + `data.target_doy_jitter_days=10.0`, `epoch_093.ckpt`, `1h57m`):**
+  - *What worked (best `0.5 m` visuals, localization & crown morphology ever):*
+    - Pixel Tree F1 **`0.1541`** (`+18.5%` over `r0tv9ddz`, beating even 2-class `qljx0cl2`'s `0.1358`), **`Ens>=0.5` F1 `0.1205`** (all-time best across all models!), **`outer/inner` F1 `0.0860 / 0.0709`** (all-time best!), **`10 m` `FSS(ens) = 0.530` / `SSR = 0.892`** (best `0.5 m`), Boundary Chamfer **`4.08 m`** (`pred→GT = 3.89 m`).
+    - **Best `0.5 m` crown distribution & 3-class balance:** `med = 11.0` vs `8.8 m²`, **`p90 = 61.8` vs `62.8 m²` (`×0.98`!)**, `count ×1.33`, **`W1(log10) = 0.117`**, **`outer/inner = 1.34` vs GT `1.39`**, tile/block CC **`R² = 0.582 / 0.793`** (`r = 0.999`), and virtually zero tiny yellow flecks at 1:1 `150 m`.
+  - *Consistent `TargetDoyFiLM` failure mode confirmed (3 for 3 runs: `6ziud1vt`, `bcyi7ati`, `25rfptbl`):* Global canopy jumped to **`14.54%`** (`8.32% outer + 6.22% inner`) vs `9.34%` GT, hurting tile/block canopy `MAE` (`9.99% / 12.46%`) and `R²` (`+0.003 / -0.167`). Because `TargetDoyFiLM` adds a spatially uniform `beta(doy)` shift *after* U-TAE temporal aggregation, it shortcuts on regional acquisition-month ↔ forest-density correlations across Morocco's 124 blocks and shifts whole-tile canopy levels on held-out clusters.
+  - *Architectural takeaway:* To get the phenology/alignment gain without month↔biome canopy leakage, conditioning on `target_doy` belongs inside the **LTAE temporal attention** rather than a post-aggregation additive bias on absolute calendar DOY.
+
+### LTAE Target-DOY Query + Relative-Lag Attention Bias (`1.5 m`, `h67hvvc3`)
+- Added two zero-init LTAE conditioning options in `ltae.py` while keeping 100% of Open-Canopy's absolute-DOY `temporal_embedding(doy_t)` untouched: `target_doy_query` (`Q_eff = Q + ΔQ(target_doy)`) and `target_doy_rel_bias` (`+ b_h(sin/cos(doy_t - target_doy))`).
+- **`h67hvvc3` (`k2sxxqxw` + `ltae_target_doy_query=true` + `ltae_target_doy_rel_bias=true` + `±10d` jitter, `1.5 m`, `epoch_061.ckpt`, `20m`):**
+  - *What worked:* Beat BOTH `k2sxxqxw` and `bcyi7ati` (`TargetDoyFiLM`) on **Pixel Tree F1 (`0.1422` vs `0.1324` / `0.1129`, beating 2c `qljx0cl2`'s `0.1358`)**, **`Ens>=0.5` F1 (`0.0997` vs `0.0683` / `0.0302`)**, **`inner_tree` F1 (`0.0660`)**, **`10 m` `FSS(ens) = 0.514` / `SSR = 0.940`**, **MOSS-Lite `E[p]` `R²` (`+0.263 / +0.058` vs `bcyi7ati`'s `+0.080 / -0.164`)**, **tile canopy bias (`-0.66%`)**, **Boundary Chamfer (`4.53 m` vs `4.76 m`)**, and **all-time best 3-class crown counting** (`tile CC R² = 0.883`, `block CC R² = 0.990`, `3-class crowns tile R² = 0.868`, `15,357` vs `16,806` GT).
+  - *What still traded off:* Flow tile canopy `R²` dropped (`+0.027`, global canopy `12.38%` vs `9.34%` GT; crowns slightly oversized `med 13.5` vs `9.0 m²`, `out/in = 1.05`). Because `ltae_target_doy_query` still conditions on absolute calendar DOY, isolating `ltae_target_doy_rel_bias=true` alone (strictly relative lag `doy_t - target_doy`) is the clean test to separate month↔biome shortcutting from true temporal alignment.
+- **`dnrkn75i` (`k2sxxqxw` + `ltae_target_doy_rel_bias=true` ONLY, `ltae_target_doy_query=false`, `±10d` jitter, `1.5 m`, `epoch_080.ckpt`, `22m`) — Decisive breakthrough (new best `1.5 m` model overall, beating even 2-class `qljx0cl2`!):**
+  - *Hypothesis confirmed 100%:* Removing absolute `target_doy` while keeping 100% of Open-Canopy's absolute-DOY `PE(doy_t)` intact and adding only the 728-param zero-init relative-lag attention logit bias `b_h(sin/cos(doy_t - target_doy))` completely eliminated month↔biome canopy leakage while keeping the full temporal-alignment boost:
+    - **Encoder calibration shattered all records:** `MOSS-Lite E[p]` hit **`tile R² = +0.487`**, **`block R² = +0.368`** (vs `qljx0cl2`'s `+0.260 / 0.000` and `k2sxxqxw`'s `+0.390 / +0.188`).
+    - **Flow canopy `R²` & multi-scale FSS beat 2-class `qljx0cl2`:** `Flow tile R² = +0.428` (`MAE 6.27%`, `r = 0.697`), **all-time best `Flow block R² = +0.244`** (`MAE 9.66%`, `r = 0.653`), global canopy **`9.39%` vs `9.34%` GT** (`+0.05%`), `10/25/50 m` `FSS(ens) = 0.525 / 0.764 / 0.874` (beating `qljx0cl2`'s `0.524 / 0.763 / 0.869` at all three scales!) and `FSS(draw) = 0.408 / 0.681 / 0.826`, `SSR = 0.880 / 0.814 / 0.770`.
+    - **Pixel F1, crown morphology & 3-class balance:** Pixel Tree F1 **`0.1373`** (`P=0.1365 / R=0.1381`, beating `qljx0cl2`'s `0.1358` and `+21.6%` over `k2sxxqxw`), `med = 9.0` vs `9.0 m²` (`×1.00`), `p90 = 56.2` vs `67.5 m²` (`×0.83`), `count ×1.12`, **all-time best `W1(log10) = 0.048`**, `outer/inner = 5.66% / 3.73%` (`1.52` vs `1.39` GT), tile/block CC `R² = 0.874 / 0.961`, 3-class crowns tile `R² = 0.841`, Boundary Chamfer **`4.42 m`**.
+
+### Native `0.5 m` `nb6c64` + LTAE `rel_bias` (`tdxekw57`) & the `bs=2 / accum=6` BatchNorm Drift Discovery
+- **`tdxekw57` (`morocco_moss_joint_3class_binlite_05m_ema`, `nb6c64` + `ltae_target_doy_rel_bias=true` + `±10d` jitter, `epoch_208.ckpt`, `3h13m`):**
+  - *Early promise → late encoder drift:* At epoch 24, `tdxekw57` hit an **all-time best `0.5 m` `val/lite/loss = 0.4056`** (beating `r0tv9ddz`'s `0.4174` and `8o976xv2`'s `0.4215`). However, unlike `1.5 m` `dnrkn75i` (where `val/lite/loss` stayed flat at `0.352 → 0.350` through epoch 98), at `0.5 m` `val/lite/loss` drifted steadily upward (`0.4056 → 0.4274 @ ep 50 → 0.4492 @ ep 208`), collapsing `Lite R²` to `+0.030 / -0.301` and dragging down Flow canopy `R²` (`-0.156 / -0.556`, `bias = -5.92%`, `F1 = 0.1225`, `count ×1.94`, `out/in = 2.80`, Chamfer `4.64 m`).
+  - *Root cause identified:* Every `0.5 m` run uses `batch_size=2` per GPU (`4` synced) with `accumulate_grad_batches=6` — causing the U-TAE decoder (`BatchNorm2d`), `LTAE2d.mlp` (`BatchNorm1d`), and `last_refine` (`BatchNorm2d`) to update running stats **`6×` per optimizer step on noisy 4-sample micro-batches** (effective momentum `0.47`/step instead of `0.10`), gradually eroding encoder calibration over 200+ epochs!
+  - *Clean architectural solution:* Because the MOSS U-TAE encoder always maps `10 m` S2 (`60×60`) → `5 m` (`120×120`) 32-ch features **independently of target GSD**, we can **freeze `dnrkn75i`'s already-calibrated encoder** (`Lite R² = +0.487 / +0.368`, trained cleanly at `bs=24`, `accum=1` with `BatchNorm` in `.eval()`!) and train ONLY the `0.5 m` `nb6c64` `FlowUNet` on top (zero encoder drift, no `joint_lite` warmup needed, ~2× faster & lower VRAM!).
+
+### Summary of What Actually Worked vs What Didn't (as of 2026-12-30)
+- **Clear wins (keep):**
+  - **Native `0.5 m` (`patch_size_s2=60`, `1200×1200`) + Binary `MOSS-Lite` + 3-Class `FlowUNet` + `geosampling` + `pretrained_scope=encoder_and_refine` + `SyncBatchNorm` + EMA (`8o976xv2`):** new overall best model, surpassing even 2-class `qljx0cl2` on tile/block canopy MAE & fCRPS (`5.99% / 5.14%`), `25 m` & `50 m` FSS (`0.768 / 0.878`) and fCRPS (`4.19% / 2.82%`), and Boundary Chamfer-L1 (`3.98 m`), while separating touching crowns into `outer`/`inner`.
+  - **`pretrained_scope=encoder_and_refine` + `norm="batch"` + `SyncBatchNorm`** (`qljx0cl2`, `k2sxxqxw`, `8o976xv2`): critical for preserving Open-Canopy's canopy-density calibration (`+0.25` to `+0.39` Lite R² jump over `encoder`-only).
+  - **Area-weighted random `geosampling`** (`8eqqhh8q` vs `jvqzfmrg`, `k2sxxqxw`, `8o976xv2`) + **`flow_reduce_on_plateau`** + **`euler-20`**.
+  - **`TargetDoyFiLM` (`6ziud1vt`)** gave the strongest Pixel Tree F1 (`0.1581`) and `10 m` FSS (`0.551`), and deserves a clean re-test with `pretrained_scope=encoder_and_refine` (plus light DOY regularization) now that the confounder is fixed.
+- **What hurt or traded off:**
+  - `pretrained_scope=encoder` without `last_refine` (all Dec 27–28 runs prior to `k2sxxqxw`): systematically degraded canopy calibration and `Lite R²`.
+  - Shrinking S2 context at `0.5 m` (`patch_size_s2=40` in `jn2m35qe`): severely hurt canopy R² (`-0.884` block) compared to full `600 m` context (`patch_size_s2=60` in `8o976xv2`, `+0.132`).
+  - `CosineAnnealingLR` from epoch 1 (`a0xzcfhk`): starved `FlowUNet` once `w_flow` ramped up at epoch 50.
+  - CFG (`ab16blko`): sharpens Chamfer (`4.11 m` at `w=2.0`) but fragments counts and reduces spread.

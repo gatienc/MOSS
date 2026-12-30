@@ -196,6 +196,7 @@ class MOSSLiteLitModule(LightningModule):
         s2: Tensor,
         target_size: tuple[int, int],
         temporal_embedding: Tensor,
+        target_doy: Tensor | None = None,
     ) -> Tensor:
         """Forward pass.
 
@@ -204,11 +205,14 @@ class MOSSLiteLitModule(LightningModule):
             target_size: (H_target, W_target) spatial output size.
             temporal_embedding: (B, T) day-of-year temporal embedding relative to
                 reference date.
+            target_doy: Optional (B,) target acquisition day-of-year.
 
         Returns:
             Logits of shape ``(B, C_out, H_target, W_target)``.
         """
-        return self.model(s2, target_size, temporal_embedding=temporal_embedding)
+        return self.model(
+            s2, target_size, temporal_embedding=temporal_embedding, target_doy=target_doy
+        )
 
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         clone_checkpoint_state_dict(checkpoint)
@@ -273,7 +277,9 @@ class MOSSLiteLitModule(LightningModule):
         s2 = batch["s2"]
         target = batch["target"].long()
         output_size = target_grid(s2.shape, self.input_gsd, self.target_gsd)
-        logits = self(s2, output_size, batch["temporal_enc_s2"])
+        logits = self(
+            s2, output_size, batch["temporal_enc_s2"], target_doy=batch.get("target_doy")
+        )
         loss, preds = supervised_segmentation_step(
             logits, target, self.criterion, self.ignore_index
         )

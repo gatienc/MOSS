@@ -36,6 +36,7 @@ from super_resolved_prediction.utils import (
     task_wrapper,
 )
 from super_resolved_prediction.utils.logging.logging_utils import ModelStats
+from super_resolved_prediction.utils.pretrained import load_pretrained_weights
 from super_resolved_prediction.utils.resume import (
     apply_resume_plan,
     read_resume_plan,
@@ -108,6 +109,12 @@ def _build_modules(
     """Instantiate data, model, optional visualization, and model statistics."""
     datamodule: LightningDataModule = instantiate(cfg.data)
     model: LightningModule = instantiate(cfg.model)
+    if cfg.get("pretrained_ckpt_path") and not cfg.get("ckpt_path"):
+        load_pretrained_weights(
+            model,
+            str(cfg.pretrained_ckpt_path),
+            scope=cfg.get("pretrained_scope", "encoder_and_refine"),
+        )
     test_visualizer = instantiate(cfg.test_visualizer) if cfg.get("test_visualizer") else None
     return datamodule, model, test_visualizer, compute_model_stats(model, datamodule)
 

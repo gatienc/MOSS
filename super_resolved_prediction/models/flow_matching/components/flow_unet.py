@@ -17,15 +17,25 @@ class FlowUNet(nn.Module):
 
     timestep_scale = 1000.0
 
-    def __init__(self, channels: int = 19, base: int = 32, num_blocks: int = 4) -> None:
+    def __init__(
+        self,
+        channels: int = 19,
+        base: int = 32,
+        num_blocks: int = 4,
+        layers_per_block: int = 1,
+        max_channels: int | None = None,
+    ) -> None:
         super().__init__()
-        block_out_channels = tuple(base * 2**index for index in range(num_blocks))
+        block_out_channels = tuple(
+            min(base * 2**index, max_channels) if max_channels is not None else base * 2**index
+            for index in range(num_blocks)
+        )
         self.spatial_multiple = 2 ** (num_blocks - 1)
         self.unet: Any = UNet2DModel(
             sample_size=None,
             in_channels=channels,
             out_channels=channels,
-            layers_per_block=1,
+            layers_per_block=layers_per_block,
             block_out_channels=block_out_channels,
             down_block_types=("DownBlock2D",) * num_blocks,
             up_block_types=("UpBlock2D",) * num_blocks,

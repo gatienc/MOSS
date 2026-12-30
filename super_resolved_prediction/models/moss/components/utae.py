@@ -88,6 +88,8 @@ class UTAE(nn.Module):
         padding_mode: PaddingMode = "reflect",
         utae_encoder_repetitions: list[int] | None = None,
         utae_decoder_repetitions: list[int] | None = None,
+        ltae_target_doy_query: bool = False,
+        ltae_target_doy_rel_bias: bool = False,
     ) -> None:
         super().__init__()
         if utae_encoder_widths is None:
@@ -151,11 +153,16 @@ class UTAE(nn.Module):
             mlp=[d_model, utae_encoder_widths[-1]],
             return_att=True,
             d_k=d_k,
+            target_doy_query=ltae_target_doy_query,
+            target_doy_rel_bias=ltae_target_doy_rel_bias,
         )
         self.temporal_aggregator = TemporalAggregator(mode=agg_mode)
 
     def forward(
-        self, input: torch.Tensor, temporal_embedding: torch.Tensor | None = None
+        self,
+        input: torch.Tensor,
+        temporal_embedding: torch.Tensor | None = None,
+        target_doy: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode a (B, T, C, H, W) time series into a (B, utae_decoder_widths[0], H', W') feature
         map.
@@ -166,6 +173,8 @@ class UTAE(nn.Module):
             input: Satellite time series; dates equal to ``pad_value`` everywhere are padding.
             temporal_embedding: (B, T) day-of-year positions, or ``None`` for no positional
                 encoding.
+            target_doy: Optional (B,) target acquisition day-of-year for LTAE attention
+                conditioning.
         """
         pad_mask = (input == self.pad_value).all(dim=-1).all(dim=-1).all(dim=-1)  # BxT
         out = self.in_conv.smart_forward(input)
@@ -176,7 +185,10 @@ class UTAE(nn.Module):
             feature_maps.append(out)
         # TEMPORAL ENCODER
         out, att = self.temporal_encoder(
-            feature_maps[-1], temporal_embedding=temporal_embedding, pad_mask=pad_mask
+            feature_maps[-1],
+            temporal_embedding=temporal_embedding,
+            pad_mask=pad_mask,
+            target_doy=target_doy,
         )
         # SPATIAL DECODER
         for i, up_block in enumerate(self.up_blocks):

@@ -85,6 +85,8 @@ class MOSSFlowLitModule(pl.LightningModule):
         argmax_last: bool = True,
         sampler: Literal["euler", "corrector"] = "euler",
         corrector_strength: float = 10.0,
+        cond_drop_prob: float = 0.0,
+        guidance_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if not validation_times or any(not 0.0 <= time <= 1.0 for time in validation_times):
@@ -114,6 +116,8 @@ class MOSSFlowLitModule(pl.LightningModule):
         self.argmax_last = argmax_last
         self.sampler = sampler
         self.corrector_strength = corrector_strength
+        self.cond_drop_prob = cond_drop_prob
+        self.guidance_scale = guidance_scale
 
         self.validation_sampling_times = tuple(
             float(time) for time in torch.linspace(0.0, 1.0, sampling_steps + 1)[1:]
@@ -232,10 +236,15 @@ class MOSSFlowLitModule(pl.LightningModule):
     def _condition_features(self, batch: Mapping[str, Tensor]) -> Tensor:
         """Build target-grid features without evaluating a classification head."""
         target_size = self.working_shape(batch["s2"].shape)
+        target_doy = batch.get("target_doy")
         context = nullcontext() if self.training else torch.no_grad()
         with context:
-            decoder_features = self.utae.get_features(batch["s2"], batch["temporal_enc_s2"])
-            condition = self.feature_head.forward_features(decoder_features, target_size)
+            decoder_features = self.utae.get_features(
+                batch["s2"], batch["temporal_enc_s2"], target_doy=target_doy
+            )
+            condition = self.feature_head.forward_features(
+                decoder_features, target_size, target_doy=target_doy
+            )
         if condition.shape[-2:] != target_size:
             raise ValueError(
                 "Feature head must produce the flow grid exactly: "
@@ -262,11 +271,29 @@ class MOSSFlowLitModule(pl.LightningModule):
         """Run the flow U-Net conditioned on ``condition``."""
         return self.flow_model(torch.cat((state, condition), dim=1), time)
 
+    def _predict_guided(self, state: Tensor, time: Tensor, condition: Tensor) -> Tensor:
+        """Run CFG-guided flow U-Net when ``guidance_scale != 1.0``, else single conditional pass."""
+        if self.guidance_scale == 1.0:
+            return self._predict(state, time, condition)
+        b = state.shape[0]
+        state_cat = torch.cat((state, state), dim=0)
+        cond_cat = torch.cat((condition, torch.zeros_like(condition)), dim=0)
+        time_cat = torch.cat((time, time), dim=0)
+        logits_cond, logits_uncond = self._predict(state_cat, time_cat, cond_cat).split(b, dim=0)
+        return logits_uncond + self.guidance_scale * (logits_cond - logits_uncond)
+
     def training_step(self, batch: Mapping[str, Tensor], batch_idx: int) -> Tensor:
         target, valid, condition, initial = self._prepare_flow_batch(batch)
         kappa = self.kappa_scheduler.sample(condition.shape[0], condition.device)
+        flow_condition = condition
+        if self.cond_drop_prob > 0.0:
+            keep = (
+                torch.rand((condition.shape[0], 1, 1, 1), device=condition.device)
+                >= self.cond_drop_prob
+            ).to(condition.dtype)
+            flow_condition = condition * keep
         flow_loss = discrete_flow_loss(
-            partial(self._predict, condition=condition),
+            partial(self._predict, condition=flow_condition),
             self.flow_head,
             initial,
             target,
@@ -295,7 +322,7 @@ class MOSSFlowLitModule(pl.LightningModule):
         target = batch["target"].long()
         loss, preds = self.joint_lite.step(self.feature_head.classify(condition), target)
         metrics = self.joint_lite.val_metrics if stage == "val" else self.joint_lite.test_metrics
-        metrics(preds, target)
+        metrics(preds, self.joint_lite.prepare_target(target))
         self.log(f"{stage}/lite/loss", loss, on_epoch=True, sync_dist=True)
         self.log_dict(metrics, on_epoch=True, sync_dist=True)
         return preds
@@ -475,8 +502,11 @@ class MOSSFlowLitModule(pl.LightningModule):
         )
         lite_prediction = self._update_lite_metrics(condition, batch, "test")
         if lite_prediction is not None:
+            lite_target = (
+                self.joint_lite.prepare_target(target) if self.joint_lite is not None else target
+            )
             self.test_lite_fid = self._update_distances(
-                self.test_lite_chamfer, self.test_lite_fid, lite_prediction, target, batch
+                self.test_lite_chamfer, self.test_lite_fid, lite_prediction, lite_target, batch
             )
         return {"preds": refined_prediction}
 
@@ -515,7 +545,7 @@ class MOSSFlowLitModule(pl.LightningModule):
         on_state: Callable[[Tensor, Tensor], None] | None = None,
         generator: torch.Generator | None = None,
     ) -> Tensor:
-        predict = partial(self._predict, condition=condition)
+        predict = partial(self._predict_guided, condition=condition)
         if self.sampler == "corrector":
             return discrete_corrector_sample(
                 predict,
@@ -596,8 +626,14 @@ class MOSSFlowLitModule(pl.LightningModule):
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         metric: Any | None,
     ) -> None:
-        """Delay the metric-driven scheduler until warmup and the joint transition finish."""
-        if self.plateau_tracking():
+        """Delay plateau schedulers until warmup + joint transition; step epoch schedulers after warmup."""
+        if isinstance(scheduler, ReduceLROnPlateau):
+            if self.plateau_tracking():
+                super().lr_scheduler_step(scheduler, metric)
+            return
+        hparams: Any = self.hparams
+        warmup: LinearWarmup | None = hparams.warmup
+        if warmup is None or not warmup.is_active(self.current_epoch):
             super().lr_scheduler_step(scheduler, metric)
 
     def plateau_tracking(self) -> bool:
